@@ -1,0 +1,123 @@
+/// Tourniquet: a spending cap for programs that pay for each request.
+///
+/// It keeps a ledger and says yes or no. It has no network and starts no program, so it cannot spend anything itself.
+namespace tourniquet
+
+const HELP: str = "tourniquet: a spending cap for programs that pay for each request
+
+  tourniquet init EACH DAY MONTH   start here: the most that one request, any 24 hours
+                                   and any 30 days may cost, such as: init 0.50 5 20
+  tourniquet hold PRICE [WHAT]     before a request: a ticket number, or why not
+  tourniquet paid TICKET [PRICE]   after it: what it cost, or all of what was held
+  tourniquet free TICKET           it cost nothing, and you are certain of that
+  tourniquet status                what is taken, what is left, what is still open
+
+Send a request only after hold printed a number, and hold the most it can cost.
+If you do not know how it ended, leave its ticket open. It keeps counting.
+
+It says 0 for yes, 1 for no, and 2 when it could not check. Take 2 as a no.
+Its files are in ~/.tourniquet, or where TOURNIQUET_HOME says.
+"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args: Vec<str> = []
+    for a in std.os.args() {
+        args.push(a.clone())
+    }
+    try {
+        let home = home_of()?
+        std.sys.Stdio.write_out(answer(home, args)?)?
+        0
+    } catch {
+        No { why } => {
+            std.sys.Stdio.eprintln("tourniquet: no. $why")
+            1
+        }
+        Trouble { why } => {
+            std.sys.Stdio.eprintln("tourniquet: could not check. $why")
+            2
+        }
+        std.sys.IoError { .. } => 2
+    }
+}
+
+priv fn home_of() -> str needs { std.sys.Env } fails { Trouble } {
+    if std.sys.Env.var_non_empty("TOURNIQUET_HOME") is .Some(place) { return place.clone() }
+    if std.sys.Env.var_non_empty("HOME") is .Some(place) { return std.path.join(place, ".tourniquet") }
+    fail Trouble { why: "Neither TOURNIQUET_HOME nor HOME says where the ledger is" }
+}
+
+priv fn answer(home: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { No, Trouble } {
+    // Without a word there is nothing to say yes to.
+    if args.len() == 0 { fail Trouble { why: "Tell me what to do. \"tourniquet help\" lists it" } }
+    let verb: str = args[0].clone()
+    if verb == "help" || verb == "--help" || verb == "-h" { return HELP.clone() }
+    if verb == "init" && args.len() == 4 {
+        let caps = "# The most that one request, any 24 hours and any 30 days may cost, in dollars.\neach ${args[1]}\nday ${args[2]}\nmonth ${args[3]}\n"
+        try {
+            let _ = read_caps(caps)?
+        } catch {
+            BadCaps { why } => fail Trouble { why: "Those are not three caps: $why" }
+        }
+        start(home, caps)?
+        return "The caps and the ledger are in $home\n"
+    }
+    if verb == "hold" && args.len() >= 2 {
+        let t = add(home, .Hold { price: amount(args[1])?, what: words_from(args, 2) })?
+        return "${t.id}\n"
+    }
+    if verb == "paid" && (args.len() == 2 || args.len() == 3) {
+        let price: Option<u64> = if args.len() == 3 { .Some(amount(args[2])?) } else { .None }
+        return paid_words(add(home, .Paid { id: ticket_number(args[1])?, price })?)
+    }
+    if verb == "free" && args.len() == 2 {
+        let t = add(home, .Free { id: ticket_number(args[1])? })?
+        return "Ticket ${t.id} cost nothing.\n"
+    }
+    if verb == "status" && args.len() == 1 {
+        let page = look(home)?
+        return status(page.tickets, page.caps, page.now)
+    }
+    fail Trouble { why: "I do not know \"${words_from(args, 0)}\". \"tourniquet help\" lists what I do" }
+}
+
+priv fn amount(text: str) -> u64 fails { Trouble } {
+    read_money(text) ?? fail Trouble { why: "\"$text\" is not an amount in dollars, such as 0.33" }
+}
+
+priv fn ticket_number(text: str) -> u64 fails { Trouble } {
+    if !all_digits(text) { fail Trouble { why: "\"$text\" is not a ticket number" } }
+    std.num.parse_u64(text) ?? fail Trouble { why: "\"$text\" is not a ticket number" }
+}
+
+priv fn words_from(args: Vec<str>, first: u64) -> str {
+    let out = ""
+    for i in first..args.len() {
+        if i > first { out.push(" ") }
+        out.push(args[i])
+    }
+    out
+}
+
+priv fn paid_words(t: Ticket) -> str {
+    let real = if t.fate is .Paid { price, .. } { price } else { t.price }
+    if real > t.price { return "Ticket ${t.id} cost ${money(real)}. Only ${money(t.price)} was held, so the caps could not stop the rest.\n" }
+    "Ticket ${t.id} cost ${money(real)}.\n"
+}
+
+pub fn status(tickets: Vec<Ticket>, caps: Caps, now: i64) -> str {
+    let out = "One request may cost ${money(caps.each)}.\n"
+    for limit in caps.limits {
+        let taken = counted(tickets, limit.long, now)
+        let left = if taken < limit.cap { limit.cap - taken } else { 0 }
+        out.push("In ${limit.name}: ${money(taken)} of ${money(limit.cap)} taken, ${money(left)} left.\n")
+    }
+    let open = ""
+    for t in tickets {
+        if t.fate != .Open { continue }
+        open.push("  ${t.id}  ${money(t.price)}  since ${show_time(t.at)}")
+        open.push(if t.what.is_empty() { "\n" } else { "  ${t.what}\n" })
+    }
+    if !open.is_empty() { out.push("\nStill open, and counting until you close them:\n$open") }
+    out
+}

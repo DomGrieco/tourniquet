@@ -1,0 +1,207 @@
+/// Every situation that can come up, tried one by one.
+///
+/// Any number of programs ask for money, send, are charged, report back, or die at any moment, while the clock moves on.
+/// The provider keeps its own list of what it charged. Whatever the order, that list never passes the cap.
+/// The yes or no comes from `refusal`, the same function that the real program asks.
+///
+/// Times are counted from now, and what is too old to matter is forgotten. That leaves a finite number of situations,
+/// so this holds for any number of requests and for ever. Only the amounts are small: prices of 1 to 3, and a cap of 5.
+namespace tourniquet
+
+/// `Right` is this program. Each of the others does one thing wrong, and has to be caught.
+@derive(std.Eq, Copy)
+enum Way {
+    Right,
+    /// Counts only what was paid, not what was promised.
+    IgnoresOpenTickets,
+    /// Closes a ticket by itself when nobody has reported on it for long enough.
+    TidiesUp,
+    /// Counts a charge from when the ticket was taken, not from when it was reported.
+    CountsFromTheAsking,
+    /// Gives the money back when a program dies in the middle of a request.
+    ForgivesTheUnknown,
+}
+
+@derive(std.Eq, std.Hash, Copy)
+enum Stage {
+    Held,
+    Sent,
+    Charged { real: u64 },
+    Paid { real: u64, at: i64 },
+    /// Its program died after sending. The charge can still come, and nobody will report it.
+    Lost,
+    LostAndForgiven,
+    /// Its program died, and no charge will come any more. The ticket stays open.
+    Dead,
+}
+
+@derive(std.Eq, std.Hash, Copy)
+struct Request { price: u64, asked: i64, stage: Stage }
+
+@derive(std.Eq, std.Hash, Copy)
+struct Charge { at: i64, real: u64 }
+
+@derive(std.Eq, std.Hash)
+struct World { requests: Vec<Request>, charges: Vec<Charge> }
+
+@derive(std.Eq, std.Hash, Copy)
+enum Move {
+    Ask { price: u64 },
+    Send { which: u64 },
+    Charge { which: u64, real: u64 },
+    Report { which: u64 },
+    /// The provider said that it did not run and costs nothing.
+    Fail { which: u64 },
+    Die { which: u64 },
+    Wait,
+}
+
+const LONG: i64 = 2
+const CAP: u64 = 5
+const DEAREST: u64 = 3
+
+@derive(Copy)
+struct Rules { way: Way }
+
+impl verify.Model<World, Move> for Rules {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World { requests: [], charges: [] }) }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Move>) {
+        out.push(.Wait)
+        for price in 1..DEAREST + 1 {
+            out.push(.Ask { price })
+        }
+        for which in 0..w.requests.len() {
+            let r = w.requests[which]
+            match r.stage {
+                .Held => {
+                    out.push(.Send { which })
+                    out.push(.Die { which })
+                }
+                .Sent => {
+                    for real in 1..r.price + 1 {
+                        out.push(.Charge { which, real })
+                    }
+                    out.push(.Fail { which })
+                    out.push(.Die { which })
+                }
+                .Charged { .. } => {
+                    out.push(.Report { which })
+                    out.push(.Die { which })
+                }
+                .Lost | .LostAndForgiven => out.push(.Charge { which, real: r.price })
+                .Paid { .. } | .Dead => ()
+            }
+        }
+    }
+
+    fn step(m: Self, w: World, a: Move) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Wait => {
+                for i in 0..next.requests.len() {
+                    let r = next.requests[i]
+                    if r.asked >= -LONG { r.asked -= 1 }
+                    if r.stage is .Paid { real, at } { r.stage = .Paid { real, at: at - 1 } }
+                    next.requests[i] = r
+                }
+                for i in 0..next.charges.len() {
+                    next.charges[i].at -= 1
+                }
+            }
+            .Ask { price } => {
+                if refusal(seen(m.way, w), Caps { each: DEAREST, limits: [Limit { name: "a while", long: LONG, cap: CAP }] }, price, 0) is .Some(_) { return .None }
+                next.requests.push(Request { price, asked: 0, stage: .Held })
+            }
+            .Send { which } => next.requests[which].stage = .Sent
+            .Charge { which, real } => {
+                next.charges.push(Charge { at: 0, real })
+                next.requests[which].stage = match w.requests[which].stage {
+                    .Sent => Stage.Charged { real }
+                    .Lost => Stage.Dead
+                    _ => Stage.Paid { real: 0, at: 0 }
+                }
+            }
+            .Report { which } => {
+                let r = w.requests[which]
+                let .Charged { real } = r.stage else { return .None }
+                next.requests[which].stage = .Paid { real, at: if m.way == .CountsFromTheAsking { r.asked } else { 0 } }
+            }
+            .Fail { which } => next.requests[which].stage = .Paid { real: 0, at: 0 }
+            .Die { which } => {
+                next.requests[which].stage = match w.requests[which].stage {
+                    .Sent => if m.way == .ForgivesTheUnknown { Stage.LostAndForgiven } else { Stage.Lost }
+                    _ => Stage.Dead
+                }
+            }
+        }
+        .Some(tidy(m.way, next))
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        // What came before the last while cannot be in one stretch with a charge of now, and was looked at when it came.
+        let sum: u64 = 0
+        for c in w.charges {
+            sum += c.real
+        }
+        if sum > CAP { broken.push(verify.FailureId.invariant("charge", .Custom("over the cap"))) }
+    }
+}
+
+/// The tickets as the program finds them in its ledger.
+priv fn seen(way: Way, w: World) -> Vec<Ticket> {
+    let out: Vec<Ticket> = []
+    for r in w.requests {
+        let open = !(r.stage is .Paid { .. }) && !(r.stage is .LostAndForgiven)
+        if open && way == .IgnoresOpenTickets { continue }
+        if open && way == .TidiesUp && r.asked < -LONG { continue }
+        let fate = if r.stage is .Paid { real, at } { Fate.Paid { price: real, at } } else if open { Fate.Open } else { Fate.Free }
+        out.push(Ticket { id: 0, price: r.price, at: r.asked, what: "", fate })
+    }
+    out
+}
+
+/// Forgets what cannot matter any more, and puts the rest in one order, because it does not matter who is who.
+priv fn tidy(way: Way, w: World) -> World {
+    let requests: Vec<Request> = []
+    for r in w.requests {
+        if r.stage is .Paid { real, at } && (real == 0 || at < -LONG) { continue }
+        let kept = r
+        if way != .TidiesUp && way != .CountsFromTheAsking { kept.asked = 0 }
+        requests.push(kept)
+    }
+    let charges: Vec<Charge> = []
+    for c in w.charges {
+        if c.at >= -LONG { charges.push(c) }
+    }
+    requests.sort_by_key(|r: Request| -> i64 { rank(r) })
+    charges.sort_by_key(|c: Charge| -> i64 { c.at * 10 + c.real.to_i64() })
+    World { requests, charges }
+}
+
+priv fn rank(r: Request) -> i64 {
+    let stage: i64 = match r.stage {
+        .Held => 0
+        .Sent => 1
+        .Charged { real } => 10 + real.to_i64()
+        .Paid { real, at } => 100 + (at + 10) * 10 + real.to_i64()
+        .Lost => 2
+        .LostAndForgiven => 3
+        .Dead => 4
+    }
+    (stage * 100 + r.asked + 10) * 10 + r.price.to_i64()
+}
+
+test "whatever happens, in any order, no stretch of time costs more than the cap" {
+    let found = verify.spec<Rules, World, Move>(Rules { way: .Right }).try_explore(.{ name: "world" }).verdict
+    found.assert_proved()
+    // The number stands in the README.
+    assert found is .Proved { stats: .Graph { states, edges, .. } } && states == 321332 && edges == 1160229
+}
+
+test "each way of doing it wrong is caught" {
+    for way in [Way.IgnoresOpenTickets, Way.TidiesUp, Way.CountsFromTheAsking, Way.ForgivesTheUnknown] {
+        let found = verify.spec<Rules, World, Move>(Rules { way }).try_explore(.{ name: "world" }).verdict
+        verify.breaks("wrong", found, op: Option.Some("charge"), kind: Option.Some(verify.FailureKind.Custom("over the cap"))).assert_caught()
+    }
+}

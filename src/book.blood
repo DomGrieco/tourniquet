@@ -1,0 +1,117 @@
+/// The only part that touches the disk.
+namespace tourniquet
+
+pub struct Trouble { why: str }
+
+/// Starts a ledger. An old one is never replaced, because that would give all its money back.
+///
+/// Two may start one at the same moment. Whoever gets the lock first writes the caps, and the other one finds them there.
+pub fn start(home: str, caps: str) needs { std.sys.Fs } fails { Trouble, No } {
+    let path = std.path.join(home, "caps")
+    // The folder may be there already. If it is not there after this either, the next line says so.
+    let _ = try { std.sys.Fs.create_dir_mode(home, 448)? } catch { std.sys.IoError { .. } => () }
+    let taken = No { why: "$path is there already. To change the caps, edit it" }
+    try {
+        // With caps and no ledger, something took the ledger away. An empty one would give all its money back.
+        if std.sys.Fs.exists(path)? { fail taken }
+        let fd = std.sys.Fs.open(std.path.join(home, "ledger"), .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        if std.sys.Fs.exists(path)? { fail taken }
+        std.sys.Fs.write_durable(path, caps, .Stable)?
+    } catch {
+        No { why } => fail No { why }
+        std.sys.IoError { .. } => fail Trouble { why: "I cannot start a ledger in $home" }
+    }
+}
+
+/// Puts one event into the ledger and answers with its ticket as it is then.
+///
+/// The ledger is locked from before it is read until the new line is on the disk, so no two programs count on the same
+/// money. Once this has answered, the line outlives a power cut. If it fails, nobody was told a number, and at worst a
+/// ticket stays open that nobody uses.
+pub fn add(home: str, event: Event) -> Ticket needs { std.sys.Fs, std.sys.Clock } fails { Trouble, No } {
+    let fd = open(home, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let caps = if event is .Hold { .. } { caps_in(home)? } else { Caps { each: 0, limits: [] } }
+        let bytes = std.sys.Fs.read_exact_at(fd, 0, std.sys.Fs.size(fd)?)?
+        let end = whole(bytes.view_of())
+        let tickets = tickets_in(home, bytes.items.slice_u8(0, end))?
+        let (id, line) = line_for(tickets, caps, event, std.sys.Clock.wall().ns / 1000000000)?
+        if line.is_empty() {
+            std.sys.Fs.sync(fd, .Stable)?
+            return tickets[id - 1].clone()
+        }
+        // It writes only what it can read again.
+        read_line(mut tickets, line, 0)?
+        if end == 0 {
+            // Before the first line, the names of the file and its folder have to be on the disk.
+            // Without them a power cut would take the whole ledger, and all its money would be free again.
+            // The pretend disk of the tests never loses a folder, so none of them would miss the second line.
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(home))?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(home) ?? ""))?
+        }
+        // The end goes last. A power cut can keep the back of what was written and lose the front, and what an earlier one
+        // left would then stand there instead. Without an end, no such mixture ever counts.
+        let _ = std.sys.Fs.write_at(fd, end, line)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let _ = std.sys.Fs.write_at(fd, end + line.len(), "\n")?
+        std.sys.Fs.sync(fd, .Stable)?
+        tickets[id - 1].clone()
+    } catch {
+        No { why } => fail No { why }
+        Trouble { why } | BadLedger { why, .. } => fail Trouble { why }
+        std.sys.IoError { .. } => fail Trouble { why: "The disk did not take the new line of $home/ledger" }
+    }
+}
+
+/// What the ledger says at one moment.
+pub struct Page { tickets: Vec<Ticket>, caps: Caps, now: i64 }
+
+/// Everything, without changing anything.
+///
+/// The last one may come from a program that died before it had answered. Whoever sees its number may still use it, so it
+/// has to be on the disk first. Otherwise a power cut takes the ticket, and the next program gets the same number.
+pub fn look(home: str) -> Page needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let fd = open(home, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .Shared)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let bytes = std.sys.Fs.read_exact_at(fd, 0, std.sys.Fs.size(fd)?)?
+        let tickets = tickets_in(home, bytes.items.slice_u8(0, whole(bytes.view_of())))?
+        Page { tickets, caps: caps_in(home)?, now: std.sys.Clock.wall().ns / 1000000000 }
+    } catch {
+        Trouble { why } => fail Trouble { why }
+        std.sys.IoError { .. } => fail Trouble { why: "I cannot read $home/ledger" }
+    }
+}
+
+pub fn caps_in(home: str) -> Caps needs { std.sys.Fs } fails { Trouble } {
+    let path = std.path.join(home, "caps")
+    try {
+        read_caps(std.sys.Fs.read_text(path)?)?
+    } catch {
+        BadCaps { why } => fail Trouble { why: "$path: $why" }
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Trouble { why: "I cannot read $path. \"tourniquet init\" makes one" }
+    }
+}
+
+priv fn open(home: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.open(std.path.join(home, "ledger"), how)?
+    } catch {
+        std.sys.IoError { .. } => fail Trouble { why: "There is no ledger in $home that I can open. \"tourniquet init\" starts one" }
+    }
+}
+
+priv fn tickets_in(home: str, bytes: [u8]) -> Vec<Ticket> fails { Trouble } {
+    try {
+        read_ledger(std.bytes.to_str(bytes)?)?
+    } catch {
+        BadLedger { line, why } => fail Trouble { why: "Line $line of $home/ledger: $why" }
+        std.Malformed { .. } => fail Trouble { why: "$home/ledger holds something that is not text" }
+    }
+}

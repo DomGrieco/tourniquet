@@ -1,0 +1,119 @@
+/// Money, and the rule that says yes or no.
+///
+/// There is no clock and no file here. The program and the model in the tests call the same functions.
+namespace tourniquet
+
+/// How a ticket ended, or that nobody knows yet.
+@derive(std.Eq, std.Hash)
+pub enum Fate {
+    Open,
+    Paid { price: u64, at: i64 },
+    Free,
+}
+
+/// One request that may cost money. Amounts are millionths of a dollar, times are seconds since 1970.
+@derive(std.Eq, std.Hash)
+pub struct Ticket { id: u64, price: u64, at: i64, what: str, fate: Fate }
+
+/// Not more than `cap` within any stretch of `long` seconds.
+pub struct Limit { name: str, long: i64, cap: u64 }
+
+pub struct Caps { each: u64, limits: Vec<Limit> }
+
+/// What counts at `now` for a limit that looks `long` seconds back.
+///
+/// An open ticket counts however old it is: its charge can still come. A paid one counts from the moment it was closed,
+/// not from the moment it was asked for, because the charge came somewhere in between.
+pub fn counted(tickets: Vec<Ticket>, long: i64, now: i64) -> u64 {
+    let sum: u64 = 0
+    for t in tickets {
+        sum += match t.fate {
+            .Open => t.price
+            .Paid { price, at } => if at >= now - long { price } else { 0 }
+            .Free => 0
+        }
+    }
+    sum
+}
+
+/// Why this price is not allowed now. `None` is a yes.
+pub fn refusal(tickets: Vec<Ticket>, caps: Caps, price: u64, now: i64) -> Option<str> {
+    if price > caps.each {
+        return .Some("${money(price)} is more than one request may cost, which is ${money(caps.each)}")
+    }
+    for limit in caps.limits {
+        let so_far = counted(tickets, limit.long, now)
+        if so_far + price > limit.cap {
+            return .Some("${money(so_far)} of ${money(limit.cap)} for ${limit.name} is taken, so ${money(price)} does not fit")
+        }
+    }
+    .None
+}
+
+const DOLLAR: u64 = 1000000
+
+/// `0.33` or `$0.33` as millionths of a dollar. `None` if it is not an amount, or not below a million dollars.
+pub fn read_money(text: str) -> Option<u64> {
+    let plain: str = if text.starts_with("$$") { text[1..].clone() } else { text.clone() }
+    let parts = plain.split(".")
+    if parts.len() > 2 || !all_digits(parts[0]) || parts[0].len() > 6 { return .None }
+    let whole = std.num.parse_u64(parts[0]) ?? 0
+    let rest: u64 = 0
+    if parts.len() == 2 {
+        if !all_digits(parts[1]) || parts[1].len() > 6 { return .None }
+        let padded = parts[1].clone()
+        while padded.len() < 6 {
+            padded.push("0")
+        }
+        rest = std.num.parse_u64(padded) ?? 0
+    }
+    .Some(whole * DOLLAR + rest)
+}
+
+pub fn all_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    !text.is_empty()
+}
+
+/// `$0.33`. Never rounded: an amount with more places shows them all.
+pub fn money(amount: u64) -> str { "$$${plain_money(amount)}" }
+
+/// `0.33`, the way it stands in the ledger.
+pub fn plain_money(amount: u64) -> str {
+    let rest: str = "${amount % DOLLAR + DOLLAR}"[1..].clone()
+    while rest.len() > 2 && rest.ends_with("0") {
+        rest = rest[0..rest.len() - 1].clone()
+    }
+    "${amount / DOLLAR}.$rest"
+}
+
+/// The caps file: three lines, each a name and an amount. All three have to be there, so that nobody forgets one.
+pub fn read_caps(text: str) -> Caps fails { BadCaps } {
+    let each: Option<u64> = .None
+    let day: Option<u64> = .None
+    let month: Option<u64> = .None
+    for raw in text.lines() {
+        let row = raw.trim()
+        if row.is_empty() || row.starts_with("#") { continue }
+        let name: str = row[0..row.find(" ") ?? row.len()].clone()
+        let said: str = row[name.len()..].trim()
+        let .Some(amount) = read_money(said) else { fail BadCaps { why: "\"$row\" is not a name and an amount" } }
+        if name == "each" && each is .None {
+            each = .Some(amount)
+        } else if name == "day" && day is .None {
+            day = .Some(amount)
+        } else if name == "month" && month is .None {
+            month = .Some(amount)
+        } else {
+            fail BadCaps { why: "\"$name\" is there twice, or is not one of each, day and month" }
+        }
+    }
+    let .Some(e) = each else { fail BadCaps { why: "it does not say what \"each\" request may cost" } }
+    let .Some(d) = day else { fail BadCaps { why: "it does not say what a \"day\" may cost" } }
+    let .Some(m) = month else { fail BadCaps { why: "it does not say what a \"month\" may cost" } }
+    Caps { each: e, limits: [Limit { name: "24 hours", long: 86400, cap: d }, Limit { name: "30 days", long: 2592000, cap: m }] }
+}
+
+pub struct BadCaps { why: str }

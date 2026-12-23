@@ -1,0 +1,257 @@
+/// A pretend disk that forgets what was not flushed.
+///
+/// The power goes off before and after every single thing that is written, and each time in sixteen ways: what was
+/// not flushed is lost, or kept, or torn in the middle. Whatever a program was told before that has to be there after it.
+namespace tourniquet
+
+const HOME: str = "/t"
+const WAYS: u64 = 16
+
+/// What the programs were told, in the order in which they were told it.
+struct Told { holds: Vec<u64>, closed: Vec<(u64, u64)> }
+
+priv fn nothing() -> Told { Told { holds: [], closed: [] } }
+
+/// A short day: a new ledger, four holds, one paid, one free. `true` when everything went through.
+priv fn day(mut told: Told, go_on: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let fine = try {
+        start(HOME, "each 2\nday 10\nmonth 60\n")?
+        true
+    } catch {
+        No { .. } | Trouble { .. } => false
+    }
+    for turn in 0u64..6 {
+        if !fine && !go_on { return false }
+        let price = 100000 * (turn + 1)
+        let event = if turn == 2 { Event.Paid { id: 1, price: .Some(50000) } } else if turn == 4 { Event.Free { id: 2 } } else { Event.Hold { price, what: "turn $turn" } }
+        try {
+            let id = add(HOME, event)?.id
+            if turn == 2 { told.closed.push((id, 50000)) } else if turn == 4 { told.closed.push((id, 0)) } else { told.holds.push(price) }
+        } catch {
+            No { .. } | Trouble { .. } => fine = false
+        }
+    }
+    fine
+}
+
+/// What is wrong with the ledger, seen by somebody who knows what was told. Empty when all is well.
+priv fn missing(told: Told) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let tickets: Vec<Ticket> = try {
+        look(HOME)?.tickets
+    } catch {
+        Trouble { why } => return if told.holds.len() > 0 { why.clone() } else { "" }
+    }
+    // Tickets are numbered from 1, and one that nobody was told about can only be the last.
+    if tickets.len() < told.holds.len() { return "${told.holds.len()} tickets were given out, and ${tickets.len()} are left" }
+    for price in told.holds {
+        if !holds(tickets, price) { return "the ticket for ${money(price)} is gone" }
+    }
+    for (id, price) in told.closed {
+        let right = if price == 0 { tickets[id - 1].fate == .Free } else { tickets[id - 1].fate is .Paid { price: p, .. } && p == price }
+        if !right { return "ticket $id is not closed any more" }
+    }
+    ""
+}
+
+priv fn all_tickets() -> Vec<Ticket> needs { std.sys.Fs, std.sys.Clock } {
+    try { look(HOME)?.tickets } catch { Trouble { .. } => [] }
+}
+
+priv fn holds(tickets: Vec<Ticket>, price: u64) -> bool {
+    for t in tickets {
+        if t.price == price { return true }
+    }
+    false
+}
+
+priv fn disk(op: std.sim.SimOp) -> std.sim.SimOut needs { std.sim.Disk } {
+    std.sim.Disk.run(op) ?? .Done
+}
+
+priv fn starts(caps: str) -> bool needs { std.sys.Fs } {
+    try { start(HOME, caps)?; true } catch { No { .. } | Trouble { .. } => false }
+}
+
+test "the caps are written once, and the ledger is never replaced" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Test } {
+        assert starts("each 2\nday 10\nmonth 60\n")
+        assert add(HOME, .Hold { price: 330000, what: "a" })?.id == 1
+        assert !starts("each 2\nday 100\nmonth 100\n")
+        assert std.sys.Fs.read_text("$HOME/caps")? == "each 2\nday 10\nmonth 60\n"
+        // Without its caps the ledger says no to everything, until there are new ones. What is taken stays taken.
+        std.sys.Fs.remove("$HOME/caps")?
+        assert try { let _ = add(HOME, .Hold { price: 1, what: "b" })?; false } catch { No { .. } => false, Trouble { .. } => true }
+        assert starts("each 2\nday 100\nmonth 100\n")
+        assert add(HOME, .Hold { price: 440000, what: "b" })?.id == 2
+        // Somebody lost the ledger and kept the caps. A new start would forget what was taken, so there is none.
+        std.sys.Fs.remove("$HOME/ledger")?
+        assert !starts("each 2\nday 100\nmonth 100\n")
+        assert !std.sys.Fs.exists("$HOME/ledger")?
+    }
+}
+
+test "saying paid twice changes nothing, and saying it with a price does" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Test } {
+        assert starts("each 2\nday 10\nmonth 60\n")
+        let _ = add(HOME, .Hold { price: 330000, what: "a" })?
+        let _ = add(HOME, .Hold { price: 330000, what: "b" })?
+        let once = add(HOME, .Paid { id: 1, price: .Some(300000) })?
+        let ledger = std.sys.Fs.read_text("$HOME/ledger")?
+        assert add(HOME, .Paid { id: 1, price: .None })? == once
+        assert std.sys.Fs.read_text("$HOME/ledger")? == ledger
+        assert add(HOME, .Paid { id: 1, price: .Some(0) })?.fate is .Paid { price: 0, .. }
+        // Somebody was certain that this one is free. It takes a price to change that.
+        let _ = add(HOME, .Free { id: 2 })?
+        assert try { let _ = add(HOME, .Paid { id: 2, price: .None })?; false } catch { No { .. } => true, Trouble { .. } => false }
+        assert add(HOME, .Paid { id: 2, price: .Some(330000) })?.fate is .Paid { price: 330000, .. }
+    }
+}
+
+/// How many things are written on a day without trouble.
+priv fn things_written() -> u64 needs { std.sys.Fs, std.sys.Clock, std.sim.Disk } {
+    let _ = disk(.Reset)
+    let _ = disk(.Cut { at: 0, before: false })
+    let all = nothing()
+    if !day(mut all, false) || all.holds.len() != 4 { return 0 }
+    if disk(.CutState) is .Cut { edges, .. } { edges } else { 0 }
+}
+
+// The numbers in the README. Each has a test of its own, so that a mistake is caught by what it breaks and not by a count.
+test "33 things are written, so there are 1,056 power cuts" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Test } {
+        assert things_written() == 33
+    }
+}
+
+test "a power cut at any moment loses nothing that anybody was told" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Test } {
+        for at in 1..things_written() + 1 {
+            for before in [true, false] {
+                for seed in 0..WAYS {
+                    let _ = disk(.Reset)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+                    let _ = disk(.Cut { at, before })
+                    let told = nothing()
+                    let _ = day(mut told, false)
+                    let _ = disk(.CutCrash { seed })
+                    let _ = disk(.Cut { at: 0, before: false })
+                    assert missing(told) == ""
+                    // And it goes on from there, even with half a line at the end of the ledger.
+                    let _ = try { start(HOME, "each 2\nday 10\nmonth 60\n")?; true } catch { No { .. } | Trouble { .. } => false }
+                    let id = try { add(HOME, .Hold { price: 1230000, what: "after" })?.id } catch { No { .. } | Trouble { .. } => 0 }
+                    assert id > 0
+                    told.holds.push(1230000)
+                    let _ = disk(.CutCrash { seed })
+                    assert missing(told) == ""
+                    assert look(HOME)?.tickets.len() == id
+                }
+            }
+        }
+    }
+}
+
+test "a disk that fails or is full never makes it forget what it told" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Test } {
+        let failed: u64 = 0
+        for kind in 0u64..8 {
+            for at in 1u64..60 {
+                for seed in 0..WAYS {
+                    let _ = disk(.Reset)
+                    std.sim.Disk.faults(match kind / 2 {
+                        0 => std.sim.SimFsFaults { eio_at: at, space: 0 }
+                        1 => std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true }
+                        2 => std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: at }
+                        _ => std.sim.SimFsFaults { eio_at: 0, space: at * 8 }
+                    })
+                    let told = nothing()
+                    if !day(mut told, true) { failed += 1 }
+                    // Now the disk works again. Every other time somebody looks before the power goes off, and what was
+                    // seen then has to be there as well.
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    let seen = if kind % 2 == 1 { all_tickets() } else { [] }
+                    let _ = disk(.CutCrash { seed })
+                    assert missing(told) == ""
+                    assert kind % 2 == 0 || all_tickets() == seen
+                }
+            }
+        }
+        assert failed == 2 * 1616
+    }
+}
+
+/// 33 tickets, and then so much text that the next line starts `left` bytes before the end of a sector.
+priv fn long_ledger(left: u64) -> str {
+    let out = ""
+    for id in 1u64..33 {
+        out.push("2026-12-23T10:00:00Z hold $id 0.50 x\n")
+    }
+    let last = "2026-12-23T10:00:00Z hold 33 0.50 "
+    "$out$last${"x".repeat(2048 - left - out.len() - last.len() - 1)}\n"
+}
+
+/// What stands in the ledger and nobody asked for. Ticket 3 may be closed with a cent, 12 with five cents, and no other one.
+priv fn made_up() -> str needs { std.sys.Fs, std.sys.Clock } {
+    let tickets: Vec<Ticket> = try {
+        look(HOME)?.tickets
+    } catch {
+        Trouble { why } => return why.clone()
+    }
+    for t in tickets {
+        let right = match t.fate {
+            .Open => true
+            .Paid { price, .. } => (t.id == 3 && price == 10000) || (t.id == 12 && price == 50000)
+            .Free => false
+        }
+        if !right { return "ticket ${t.id} is closed" }
+    }
+    if tickets.len() == 33 { "" } else { "there are ${tickets.len()} tickets" }
+}
+
+/// The first cut leaves half a line. The second one comes while the next line is written over it, and that one may lose its
+/// front and keep its back: "paid 3" and "2 0.05" would be "paid 32 0.05", and ticket 32 would cost five cents.
+test "two power cuts in a row never mix two half lines into one that nobody asked for" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Test } {
+        let pairs: u64 = 0
+        for left in 1u64..36 {
+            let old = long_ledger(left)
+            let seen: Vec<str> = []
+            for first in 0u64..4 * MORE_WAYS {
+                let _ = disk(.Reset)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+                let _ = disk(.MakeDirAll { path: HOME })
+                let _ = disk(.Write { path: "$HOME/caps", bytes: std.slice.to_vec<u8>("each 2\nday 100\nmonth 100\n") })
+                let after = cut_during(old, .Paid { id: 3, price: .Some(10000) }, first)?
+                assert made_up() == ""
+                if has(seen, after) { continue }
+                seen.push(after.clone())
+                for second in 0u64..4 * MORE_WAYS {
+                    let _ = cut_during(after, .Paid { id: 12, price: .Some(50000) }, second)?
+                    pairs += 1
+                    assert made_up() == ""
+                }
+            }
+        }
+        assert pairs == 201728
+    }
+}
+
+/// Enough to see every mixture of what was there and what was written, sector by sector and in the middle of one.
+const MORE_WAYS: u64 = 64
+
+/// The power goes off right after one of the four steps that put a line into this ledger. Answers with what is left.
+priv fn cut_during(ledger: str, event: Event, which: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sim.Disk } fails { std.sys.IoError, std.Malformed } {
+    let _ = disk(.Write { path: "$HOME/ledger", bytes: std.slice.to_vec<u8>(ledger) })
+    let _ = disk(.Cut { at: 0, before: false })
+    let _ = disk(.Cut { at: which / MORE_WAYS + 1, before: false })
+    let _ = try { let _ = add(HOME, event)?; true } catch { No { .. } | Trouble { .. } => false }
+    let _ = disk(.CutCrash { seed: which % MORE_WAYS })
+    let _ = disk(.Cut { at: 0, before: false })
+    std.sys.Fs.read_text("$HOME/ledger")?
+}
+
+priv fn has(seen: Vec<str>, text: str) -> bool {
+    for s in seen {
+        if s == text { return true }
+    }
+    false
+}

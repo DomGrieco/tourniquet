@@ -1,0 +1,109 @@
+namespace tourniquet
+
+const START: i64 = 1766487302
+
+priv fn wide() -> Caps { Caps { each: 5000000, limits: [Limit { name: "24 hours", long: 86400, cap: 50000000 }] } }
+
+/// A ledger written by the program itself, one event a minute.
+priv fn written(events: Vec<Event>) -> str fails { BadLedger, No } {
+    let text = ""
+    let now = START
+    for e in events {
+        let (_, line) = line_for(read_ledger(text)?, wide(), e, now)?
+        text.push("$line\n")
+        now += 60
+    }
+    text
+}
+
+test "what is written is read back the same" {
+    let text = written([
+        .Hold { price: 330000, what: "one leap, look 1" }, .Hold { price: 1234500, what: "" }, .Hold { price: 15, what: "paid 1 0.01" },
+        .Paid { id: 1, price: .None }, .Paid { id: 2, price: .Some(1000000) }, .Free { id: 3 },
+    ])?
+    assert text == "2025-12-23T10:55:02Z hold 1 0.33 one leap, look 1
+2025-12-23T10:56:02Z hold 2 1.2345
+2025-12-23T10:57:02Z hold 3 0.000015 paid 1 0.01
+2025-12-23T10:58:02Z paid 1 0.33
+2025-12-23T10:59:02Z paid 2 1.00
+2025-12-23T11:00:02Z free 3
+"
+    let tickets = read_ledger(text)?
+    assert tickets == [
+        Ticket { id: 1, price: 330000, at: START, what: "one leap, look 1", fate: .Paid { price: 330000, at: START + 180 } },
+        Ticket { id: 2, price: 1234500, at: START + 60, what: "", fate: .Paid { price: 1000000, at: START + 240 } },
+        Ticket { id: 3, price: 15, at: START + 120, what: "paid 1 0.01", fate: .Free },
+    ]
+}
+
+test "half a line at the end does not count, however much of it is there" {
+    let first = written([.Hold { price: 330000, what: "a" }])?
+    let both = written([.Hold { price: 330000, what: "a" }, .Hold { price: 440000, what: "b" }])?
+    for n in first.len()..both.len() {
+        assert whole(both[0..n]) == first.len()
+    }
+    assert whole(both) == both.len()
+    assert whole("") == 0
+}
+
+priv fn trouble_with(text: str) -> str {
+    try {
+        let _ = read_ledger(text)?
+        ""
+    } catch {
+        BadLedger { line, why } => "$line: $why"
+    }
+}
+
+test "a line it does not understand is never skipped" {
+    let good = "2026-12-23T10:55:02Z hold 1 0.33 a\n"
+    assert trouble_with(good) == ""
+    let bad = [
+        "2026-12-23T10:55:02Z hold 3 0.33 a", "2026-12-23T10:55:02Z hold 1 0.33 a", "2026-12-23T10:55:02Z hold 2 lots", "2026-12-23T10:55:02Z hold 2",
+        "2026-12-23T10:55:02Z hold two 0.33", "yesterday hold 2 0.33", "2026-12-23 hold 2 0.33", "2026-13-23T10:55:02Z hold 2 0.33",
+        "2026-12-23T10:55:02Z paid 2 0.33", "2026-12-23T10:55:02Z paid 1", "2026-12-23T10:55:02Z paid 1 0.33 more", "2026-12-23T10:55:02Z paid 0 0.33",
+        "2026-12-23T10:55:02Z free 2", "2026-12-23T10:55:02Z free 1 now", "2026-12-23T10:55:02Z gift 1", "", "# a note", "2026-12-23T10:55:02Z  hold 2 0.33",
+    ]
+    for row in bad {
+        let said = trouble_with("$good$row\n")
+        assert said.starts_with("2: ")
+    }
+}
+
+priv fn refused(tickets: Vec<Ticket>, event: Event) -> str {
+    try {
+        let _ = line_for(tickets, wide(), event, START)?
+        ""
+    } catch {
+        No { why } => why
+    }
+}
+
+test "only what makes sense gets a line" {
+    let tickets = read_ledger(written([.Hold { price: 330000, what: "a" }, .Hold { price: 330000, what: "b" }, .Paid { id: 1, price: .None }])?)?
+    assert refused(tickets, .Free { id: 1 }) == "Ticket 1 is closed already"
+    assert refused(tickets, .Free { id: 2 }) == ""
+    assert refused(tickets, .Free { id: 3 }) == "There is no ticket 3"
+    assert refused(tickets, .Paid { id: 0, price: .None }) == "There is no ticket 0"
+    // A price that turns out later may still be put right.
+    assert refused(tickets, .Paid { id: 1, price: .Some(400000) }) == ""
+    for what in ["two\nlines", "a\u{1b}[2Jb", " a", "a\t"] {
+        assert refused(tickets, .Hold { price: 1, what: what.clone() }).contains("one line")
+    }
+    let long = ""
+    while long.len() < 201 {
+        long.push("x")
+    }
+    assert refused(tickets, .Hold { price: 1, what: long }).contains("200")
+}
+
+test "the status says what is taken, left and open" {
+    let tickets = read_ledger(written([.Hold { price: 330000, what: "one leap, look 1" }, .Hold { price: 4000000, what: "" }, .Paid { id: 1, price: .Some(300000) }])?)?
+    assert status(tickets, wide(), START + 200) == "One request may cost $$5.00.
+In 24 hours: $$4.30 of $$50.00 taken, $$45.70 left.
+
+Still open, and counting until you close them:
+  2  $$4.00  since 2025-12-23T10:56:02Z
+"
+    assert status(tickets, wide(), START + 90000).contains("$$4.00 of $$50.00 taken")
+}

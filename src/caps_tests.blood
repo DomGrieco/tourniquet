@@ -1,0 +1,75 @@
+namespace tourniquet
+
+test "amounts are read exactly or not at all" {
+    assert read_money("0.33") == .Some(330000)
+    assert read_money("$$5") == .Some(5000000)
+    assert read_money("12.5") == .Some(12500000)
+    assert read_money("0.000015") == .Some(15)
+    for bad in ["", "$$", ".5", "5.", "-1", "1e3", "1,000", "0.0000001", "1.2.3", "five", "1000000", " 1"] {
+        assert read_money(bad) is .None
+    }
+}
+
+test "amounts are written without rounding" {
+    assert money(330000) == "$$0.33"
+    assert money(5000000) == "$$5.00"
+    assert money(15) == "$$0.000015"
+    assert money(1230000) == "$$1.23"
+    assert money(1234500) == "$$1.2345"
+    for n in [0u64, 1, 10, 999999, 1000000, 123456789] {
+        assert read_money(plain_money(n)) == .Some(n)
+    }
+}
+
+priv fn caps_problem(text: str) -> str {
+    try {
+        let _ = read_caps(text)?
+        ""
+    } catch {
+        BadCaps { why } => why
+    }
+}
+
+test "all three caps have to be there, once" {
+    let caps = read_caps("# mine\neach   2.00\nday   10\n\nmonth $$60.00\n")?
+    assert caps.each == 2000000
+    assert caps.limits[0].cap == 10000000
+    assert caps.limits[1].cap == 60000000
+    assert caps_problem("each 2\nday 10\n").contains("month")
+    assert caps_problem("each 2\nday 10\nmonth 60\nday 20\n").contains("twice")
+    assert caps_problem("each 2\nday 10\nmonth lots\n").contains("lots")
+    assert caps_problem("each 2\nweek 10\nmonth 60\n").contains("week")
+    assert caps_problem("").contains("each")
+}
+
+const HOUR: i64 = 3600
+
+priv fn some_caps() -> Caps {
+    Caps { each: 2000000, limits: [Limit { name: "24 hours", long: 24 * HOUR, cap: 5000000 }] }
+}
+
+priv fn ticket(id: u64, price: u64, at: i64, move fate: Fate) -> Ticket { Ticket { id, price, at, what: "", fate } }
+
+test "a request may cost its cap and not a cent more" {
+    assert refusal([], some_caps(), 2000000, 0) is .None
+    let why = refusal([], some_caps(), 2000001, 0) ?? ""
+    assert why == "$$2.000001 is more than one request may cost, which is $$2.00"
+}
+
+test "open tickets count for ever, closed ones for a day, free ones never" {
+    let now = 100 * HOUR
+    let open = ticket(1, 2000000, 0, .Open)
+    let old = ticket(2, 2000000, 0, .Paid { price: 2000000, at: 75 * HOUR })
+    let fresh = ticket(3, 1000000, 0, .Paid { price: 1500000, at: 76 * HOUR })
+    let free = ticket(4, 2000000, 99 * HOUR, .Free)
+    let tickets: Vec<Ticket> = [open, old, fresh, free]
+    assert counted(tickets, 24 * HOUR, now) == 3500000
+    assert refusal(tickets, some_caps(), 1500000, now) is .None
+    let why = refusal(tickets, some_caps(), 1500001, now) ?? ""
+    assert why == "$$3.50 of $$5.00 for 24 hours is taken, so $$1.500001 does not fit"
+}
+
+test "a clock that was set back does not give money back" {
+    let paid = ticket(1, 2000000, 50 * HOUR, .Paid { price: 2000000, at: 50 * HOUR })
+    assert counted([paid], 24 * HOUR, 10 * HOUR) == 2000000
+}

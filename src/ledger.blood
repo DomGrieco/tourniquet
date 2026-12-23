@@ -1,0 +1,106 @@
+/// The ledger: one line for every event, only ever added to.
+///
+///     2026-12-23T10:55:02Z hold 1 0.33 one leap, look 1
+///     2026-12-23T10:57:40Z paid 1 0.33
+///     2026-12-23T10:58:00Z free 2
+namespace tourniquet
+
+pub enum Event {
+    Hold { price: u64, what: str },
+    /// What it really cost. `None` means all that was held, and changes nothing when it was said before.
+    Paid { id: u64, price: Option<u64> },
+    Free { id: u64 },
+}
+
+pub struct BadLedger { line: u64, why: str }
+
+/// The ledger or the event does not allow it. That is a no, and not a fault.
+pub struct No { why: str }
+
+/// Where the last whole line ends. A line gets its end last, when the rest of it is on the disk. So whatever stands
+/// behind the last end was cut off while it was being written. Nobody was told about it, and it does not count.
+pub fn whole(bytes: [u8]) -> u64 {
+    let end = bytes.len
+    while end > 0 && bytes[end - 1] != '\n' {
+        end -= 1
+    }
+    end
+}
+
+/// Reads whole lines.
+pub fn read_ledger(text: str) -> Vec<Ticket> fails { BadLedger } {
+    let tickets: Vec<Ticket> = []
+    let line: u64 = 0
+    for row in text.lines() {
+        line += 1
+        read_line(mut tickets, row, line)?
+    }
+    tickets
+}
+
+/// Reads one line strictly. One that is not understood could be a request that cost money, so it is never skipped.
+pub fn read_line(mut tickets: Vec<Ticket>, row: str, line: u64) fails { BadLedger } {
+    let words = row.split(" ")
+    if words.len() < 3 { fail BadLedger { line, why: "it is not a line of this ledger" } }
+    let at = read_time(words[0]) ?? fail BadLedger { line, why: "it does not start with a time" }
+    let id: u64 = if all_digits(words[2]) { std.num.parse_u64(words[2]) ?? 0 } else { 0 }
+    let price: Option<u64> = if words.len() > 3 { read_money(words[3]) } else { .None }
+    if words[1] == "hold" {
+        let .Some(p) = price else { fail BadLedger { line, why: "it does not say how much was held" } }
+        if id != tickets.len() + 1 { fail BadLedger { line, why: "ticket ${tickets.len() + 1} should come here" } }
+        let start = words[0].len() + words[1].len() + words[2].len() + words[3].len() + 4
+        let what: str = if start < row.len() { row[start..].clone() } else { "" }
+        tickets.push(Ticket { id, price: p, at, what, fate: .Open })
+        return ()
+    }
+    if id == 0 || id > tickets.len() { fail BadLedger { line, why: "there is no ticket ${words[2]} above it" } }
+    if words[1] == "paid" && words.len() == 4 {
+        let .Some(p) = price else { fail BadLedger { line, why: "it does not say what was paid" } }
+        tickets[id - 1].fate = .Paid { price: p, at }
+    } else if words[1] == "free" && words.len() == 3 {
+        tickets[id - 1].fate = .Free
+    } else {
+        fail BadLedger { line, why: "it is not a line of this ledger" }
+    }
+}
+
+/// The ticket and the line an event adds at `now`, without its end, or why it cannot be. The line is empty when there is
+/// nothing to add.
+pub fn line_for(tickets: Vec<Ticket>, caps: Caps, event: Event, now: i64) -> (u64, str) fails { No } {
+    let time = show_time(now)
+    match event {
+        .Hold { price, what } => {
+            if !one_line(what) { fail No { why: "What it is for has to be one line of at most 200 letters" } }
+            if refusal(tickets, caps, price, now) is .Some(why) { fail No { why } }
+            let id = tickets.len() + 1
+            (id, if what.is_empty() { "$time hold $id ${plain_money(price)}" } else { "$time hold $id ${plain_money(price)} $what" })
+        }
+        .Paid { id, price } => {
+            if id == 0 || id > tickets.len() { fail No { why: "There is no ticket $id" } }
+            let t = tickets[id - 1]
+            // Somebody was certain. A program that only says "it ran" does not change that.
+            if price is .None && t.fate == .Free { fail No { why: "Ticket $id was closed as free. If it did cost something, say how much" } }
+            (id, if price is .None && t.fate is .Paid { .. } { "" } else { "$time paid $id ${plain_money(price ?? t.price)}" })
+        }
+        .Free { id } => {
+            if id == 0 || id > tickets.len() { fail No { why: "There is no ticket $id" } }
+            if tickets[id - 1].fate != .Open { fail No { why: "Ticket $id is closed already" } }
+            (id, "$time free $id")
+        }
+    }
+}
+
+priv fn one_line(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < ' ' || text.byte(i) == 127 { return false }
+    }
+    text.len() <= 200 && text.trim() == text
+}
+
+pub fn show_time(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }) }
+
+priv fn read_time(text: str) -> Option<i64> {
+    if text.len() != 20 || !text.ends_with("Z") { return .None }
+    let t = std.time.parse_rfc3339(text) ?? return .None
+    .Some(t.ns / 1000000000)
+}

@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Kling 4.5 on fal, through the cap.
+
+  render --seconds 5 PROMPT_FILE    a 480p draft; - reads the prompt from a pipe
+  render finish TICKET              the same film as that draft, in 1080p
+  render resume TICKET              go on with a request that was sent already, or fetch
+                                    its film once more
+
+  --size 1080p     the full size at once
+  --shape 9:16     16:9 if you do not say, or one of 1:1 4:3 3:4 21:9
+  --out FILE       render-TICKET.mp4 if you do not say
+
+It shows what it will send and what that costs, and sends it only after a yes in
+the terminal. It says 0 when the film is there, 1 for a no, 2 when it does not know.
+
+The key comes from the Keychain, see the README, or from the command in
+RENDER_KEY_COMMAND.
+"""
+import argparse, contextlib, errno, fcntl, http.client, json, os, shlex, shutil, signal, subprocess, sys, time, traceback, urllib.parse
+
+MODEL = "kling/v4.5-preview"
+# Millionths of a dollar for one second, as fal.ai showed them on 23 December 2026. If fal changes them, change them here.
+PRICE = {"480p": 66_000, "1080p": 246_000}
+SHAPES = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
+TWO_WEEKS = 14 * 24 * 3600  # as long as a draft can be finished
+HOME = os.environ.get("TOURNIQUET_HOME") or os.path.expanduser("~/.tourniquet")
+STOPS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+pretend = None  # the port of a pretend fal on this computer, for the tests
+
+
+class Stop(Exception):
+    """The end, with an exit code: 1 is a no, 2 is "I do not know"."""
+
+    def __init__(self, code, why):
+        super().__init__(why)
+        self.code = code
+
+
+class NotSent(Exception):
+    """There was no connection, so nobody got the request."""
+
+
+class Unknown(Exception):
+    """It may have arrived."""
+
+
+def cap(*words):
+    program = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tourniquet")
+    if not os.path.exists(program):
+        program = shutil.which("tourniquet")
+    if not program:
+        raise Stop(2, "I cannot find tourniquet, and without it I send nothing")
+    r = subprocess.run([program, *words], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    if r.returncode != 0:
+        raise Stop(1 if r.returncode == 1 else 2, r.stderr.strip() or "tourniquet did not finish")
+    return r.stdout.strip()
+
+
+def dollars(amount):
+    return f"{amount // 1_000_000}.{amount % 1_000_000:06}"
+
+
+def shown(amount):
+    whole, rest = dollars(amount).split(".")
+    return f"${whole}.{rest.rstrip('0').ljust(2, '0')}"
+
+
+def visible(text):
+    """Nothing in it can hide from the person who has to say yes."""
+    return "".join(c if c.isprintable() or c in "\n\t" else repr(c)[1:-1] for c in text)
+
+
+# ---- what is known about a ticket
+
+
+def file_of(ticket):
+    return os.path.join(HOME, "requests", f"{ticket}.json")
+
+
+def save(ticket, known):
+    """On the disk when this returns, and always whole."""
+    path = file_of(ticket)
+    part = f"{path}.{os.getpid()}"  # its own, because two may work on one ticket
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(known, f, indent=1)
+    to_the_disk(part)
+    os.replace(part, path)
+    to_the_disk(os.path.dirname(path))
+    to_the_disk(HOME)
+
+
+def to_the_disk(path):
+    """A file, or a folder with the names in it."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)  # on a Mac, fsync alone stops at the memory of the disk
+    except (AttributeError, OSError) as e:
+        if getattr(e, "errno", errno.ENOTSUP) not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY):
+            raise
+        os.fsync(fd)  # not a Mac, or a disk that does not know the other one
+    finally:
+        os.close(fd)
+
+
+def load(ticket):
+    if not ticket.isdigit():
+        raise Stop(2, f'"{visible(ticket)}" is not a ticket number')
+    try:
+        with open(file_of(ticket)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        raise Stop(2, f"I know nothing about ticket {ticket}")
+
+
+# ---- fal
+
+
+def key():
+    if pretend:
+        return "pretend"
+    words = shlex.split(os.environ.get("RENDER_KEY_COMMAND", "")) or ["/usr/bin/security", "find-generic-password", "-s", "tourniquet.fal", "-w"]
+    try:
+        found = subprocess.run(words, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    except OSError:
+        raise Stop(2, f"I cannot run {words[0]} to get the key")
+    word = found.stdout.strip()
+    if found.returncode != 0 or not word.isascii() or not word.isprintable() or " " in word or not word:
+        raise Stop(2, "I got no key. The README says where to put it")
+    return word
+
+
+def is_fal(address):
+    """The only place the key may go."""
+    if pretend:
+        return address.startswith(f"http://127.0.0.1:{pretend}/")
+    return address.startswith("https://queue.fal.run/")
+
+
+def is_file(address):
+    if pretend:
+        return is_fal(address)
+    at = urllib.parse.urlsplit(address)
+    return at.scheme == "https" and (at.netloc == "fal.media" or at.netloc.endswith(".fal.media")) and "@" not in at.netloc
+
+
+def connect(address, seconds):
+    """Ready to ask, and nothing is sent yet. Answers with the connection and what to ask it for."""
+    at = urllib.parse.urlsplit(address)
+    kind = http.client.HTTPConnection if pretend else http.client.HTTPSConnection
+    line = kind(at.netloc, timeout=seconds)
+    close = line.close
+
+    def quietly():
+        with contextlib.suppress(OSError):  # what came over it is what counts
+            close()
+
+    line.close = quietly  # http.client calls it too, before it hands over an answer
+    try:
+        line.connect()
+    except OSError as e:
+        raise NotSent(str(e))
+    return line, at.path + (f"?{at.query}" if at.query else "")
+
+
+def call(line, method, path, secret, body=None):
+    """One request to fal, sent once. It follows no redirect and does not try again."""
+    headers = {"Authorization": f"Key {secret}", "Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        # fal repeats a failed run up to ten times by itself. One ticket is for one run.
+        headers["X-Fal-No-Retry"] = "1"
+        headers["X-Fal-Object-Lifecycle-Preference"] = json.dumps({"expiration_duration_seconds": TWO_WEEKS})
+    try:
+        line.request(method, path, None if body is None else json.dumps(body), headers)
+        answer = line.getresponse()
+        return answer.status, answer.read(4_000_000).decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException) as e:
+        raise Unknown(f"{type(e).__name__} {e}")
+    finally:
+        line.close()
+
+
+def said(text):
+    """The part of fal's answer that a person can use."""
+    try:
+        detail = json.loads(text).get("detail", text)
+        if isinstance(detail, list):
+            detail = "; ".join(str(d.get("msg", d)) if isinstance(d, dict) else str(d) for d in detail)
+    except (ValueError, AttributeError):
+        detail = text
+    return visible(" ".join(str(detail).split()))[:300] or "nothing"
+
+
+# ---- one request, from the yes to the film
+
+
+def ask(what, price):
+    """Only a person at a terminal can say yes, and says it for this one request."""
+    try:
+        with open("/dev/tty", "w", errors="backslashreplace") as out, open("/dev/tty") as typed:
+            out.write(f"{what} It costs {shown(price)}.\n\n{cap('status')}\n\nType yes to send it: ")
+            out.flush()
+            answer = typed.readline().strip()
+    except OSError:
+        raise Stop(2, "I send it only after a yes in a terminal, and there is none")
+    except KeyboardInterrupt:
+        answer = ""
+    if answer.lower() != "yes":
+        raise Stop(1, "Nothing was sent, and nothing was held")
+
+
+def send(endpoint, body, seconds, price, name, until=None):
+    """Answers with the ticket when fal has the request and its address is written down. `until` is when it is too late."""
+    secret = key()
+    root = f"http://127.0.0.1:{pretend}" if pretend else "https://queue.fal.run"
+    try:
+        line, path = connect(f"{root}/{endpoint}", 120)
+    except NotSent as e:
+        raise Stop(2, f"I could not reach fal, so nothing was sent and nothing was held: {e}")
+    except KeyboardInterrupt:
+        raise Stop(1, "Nothing was sent, and nothing was held")
+    # Without the address in fal's answer nobody finds the film again. So from here on a Ctrl-C waits for that answer.
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
+    ticket = cap("hold", dollars(price), *name.encode()[:200].decode("utf-8", "ignore").split())
+    known = {"endpoint": endpoint, "body": body, "seconds": seconds, "price": price}
+    open_words = f"Ticket {ticket} stays open and keeps counting. See at fal.ai what became of it, then close it: tourniquet paid {ticket}, or tourniquet free {ticket} if it never ran"
+    try:
+        save(ticket, known)
+    except OSError as e:
+        cap("free", ticket)
+        raise Stop(2, f"I cannot write in {HOME}, so I sent nothing, and ticket {ticket} is closed: {e}")
+    # The last moment. All of this can have taken a while, and so can a yes.
+    late = until is not None and until < time.time()
+    if late or signal.sigpending() & STOPS:
+        cap("free", ticket)
+        raise Stop(1, f"{'By now the draft is too old. ' if late else ''}Nothing was sent, and ticket {ticket} is closed")
+    print("sending", flush=True)
+    try:
+        status, text = call(line, "POST", path, secret, body)
+    except Unknown as e:
+        raise Stop(2, f"I do not know whether fal got it ({e}). {open_words}")
+    if status in (401, 403):
+        cap("free", ticket)
+        raise Stop(1, f"fal does not let this key in, so nothing ran, and ticket {ticket} is closed. It says: {said(text)}")
+    if 400 <= status < 500:
+        cap("paid", ticket)
+        raise Stop(1, f"fal refused it: {said(text)}\nIt does not say whether a refusal costs something, so ticket {ticket} counts in full. If your bill shows nothing: tourniquet paid {ticket} 0")
+    try:
+        answer = json.loads(text)
+        known["status_url"], known["response_url"] = answer["status_url"], answer["response_url"]
+        good = 200 <= status < 300 and is_fal(known["status_url"]) and is_fal(known["response_url"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        good = False
+    if not good:
+        raise Stop(2, f"I do not understand fal's answer ({status}): {said(text)}\n{open_words}")
+    try:
+        save(ticket, known)
+    except OSError as e:
+        again = shlex.join(["render", "resume", ticket, visible(known["status_url"]), visible(known["response_url"])])
+        raise Stop(2, f"fal has it, but I cannot write down where ({e}). When there is room again:\n{again}")
+    return ticket, secret
+
+
+def film_of(answer):
+    film = answer.get("video")
+    film = film.get("url") if isinstance(film, dict) else None
+    return film if isinstance(film, str) else None
+
+
+def patiently(address, secret, good):
+    """Looking costs nothing, so it may be done again and again. It gives up after 20 answers in a row that are not good."""
+    for _ in range(20):
+        try:
+            if not is_fal(address):
+                raise Unknown(f"the key does not go to {visible(address)[:200]}")
+            line, path = connect(address, 120)
+            status, text = call(line, "GET", path, secret)
+            answer = json.loads(text)
+            if isinstance(answer, dict) and good(status, answer):
+                return answer
+            why = f"{status}: {said(text)}"
+        except (NotSent, Unknown, ValueError) as e:
+            why = str(e)
+        time.sleep(0.02 if pretend else 5)
+    raise Stop(2, f"fal does not answer ({why})")
+
+
+def wait(ticket, out, secret=None):
+    if os.path.exists(out):
+        raise Stop(2, f"{out} is there already. Give the film another name with --out")
+    known = load(ticket)
+    if "status_url" not in known:
+        raise Stop(2, f"Ticket {ticket} has no address at fal, so I do not know whether fal ever got it. See at fal.ai")
+    # It asks again every time, which costs nothing. An old answer can be wrong, or name a place that is gone.
+    answer = known["answer"] = the_end_of(ticket, known, secret or key())
+    save(ticket, known)
+    film = film_of(answer)
+    if not is_file(film):
+        raise Stop(2, f"The film is ready, but not at a place I know, so I leave it there: {visible(film)[:300]}")
+    fetch(film, out)
+    print(f"{out}   {shown(known['price'])}")
+    until = answer.get("draft_expires_at")
+    if isinstance(answer.get("draft_id"), str) and isinstance(until, (int, float)):
+        print(f"In 1080p it costs {shown(known['seconds'] * PRICE['1080p'])} more, until {time.strftime('%d %B', time.localtime(until / 1000))}: render finish {ticket}")
+
+
+def the_end_of(ticket, known, secret):
+    """Waits for the film, and answers with what fal says about it. Nothing else is an end, so nothing else is kept."""
+    now = None
+    while now != "COMPLETED":
+        if now:
+            time.sleep(0.02 if pretend else 5)
+        answer = patiently(known["status_url"], secret, lambda status, a: status in (200, 202) and isinstance(a.get("status"), str))
+        if answer["status"] != now:
+            now = answer["status"]
+            print({"IN_QUEUE": "waiting", "IN_PROGRESS": "rendering", "COMPLETED": "done"}.get(now, f"fal says {visible(now)[:60]}"), flush=True)
+    if not answer.get("error"):
+        # 400 and 422 say what was wrong with the request.
+        answer = patiently(known["response_url"], secret, lambda status, a: film_of(a) if status == 200 else status in (400, 422))
+    film = film_of(answer)
+    try:
+        cap("paid", ticket)  # it ran, so it counts; saying it twice changes nothing
+    except Stop as no:
+        # Somebody closed it as free. Without a film that may well be right, and a film proves them wrong.
+        if no.code != 1:
+            raise
+        if film:
+            cap("paid", ticket, dollars(known["price"]))
+    if not film:
+        why = visible(str(answer.get("error") or said(json.dumps(answer))))[:300]
+        raise Stop(1, f"fal could not make it: {why}\nIf nobody has said otherwise, ticket {ticket} counts in full. If your bill shows less: tourniquet paid {ticket} AMOUNT")
+    return answer
+
+
+def fetch(film, out):
+    """The key stays here. The name is taken only when the whole film is there."""
+    part = f"{out}.{os.getpid()}.part"
+    for _ in range(5):
+        try:
+            line, path = connect(film, 60)
+            with contextlib.closing(line):
+                line.request("GET", path)
+                answer = line.getresponse()
+                long = answer.getheader("Content-Length")
+                with open(part, "wb") as f:
+                    shutil.copyfileobj(answer, f)
+                    size = f.tell()
+            # Without a length nobody can tell half a film from a whole one. In pieces, http.client sees to it.
+            if answer.status == 200 and size > 0 and (answer.chunked or long == str(size)):
+                try:
+                    os.close(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL))  # from here on the name is ours
+                except FileExistsError:
+                    raise Stop(2, f"{out} is there already. The film is in {part}")
+                os.replace(part, out)
+                return
+            why = f"{answer.status}, {size} of {long or 'nobody knows how many'} bytes"
+        except (OSError, http.client.HTTPException, NotSent) as e:
+            why = str(e)
+        time.sleep(0.02 if pretend else 5)
+    with contextlib.suppress(OSError):
+        os.remove(part)
+    raise Stop(2, f"The film is ready and paid, but I could not fetch it ({why})")
+
+
+def main():
+    global pretend
+    p = argparse.ArgumentParser(usage=__doc__, add_help=False)
+    p.add_argument("words", nargs="*")
+    p.add_argument("--seconds", type=int)
+    p.add_argument("--size", choices=PRICE, default="480p")
+    p.add_argument("--shape", choices=SHAPES, default="16:9")
+    p.add_argument("--out")
+    p.add_argument("--pretend", type=int, help=argparse.SUPPRESS)
+    p.add_argument("-h", "--help", action="store_true")
+    a = p.parse_args()
+    pretend = a.pretend
+    if a.help:
+        print(__doc__.strip())
+        return
+    if a.out and os.path.exists(a.out):
+        raise Stop(2, f"{a.out} is there already")
+    verb = a.words[0] if len(a.words) > 1 else None
+    secret = None
+    if verb == "resume" and len(a.words) in (2, 4):
+        ticket = a.words[1]
+        if len(a.words) == 4:  # where it is, because that could not be written down
+            known = load(ticket)
+            if "status_url" in known or not all(is_fal(address) for address in a.words[2:]):
+                raise Stop(2, f"Ticket {ticket} has an address already, or this is not one at fal")
+            known["status_url"], known["response_url"] = a.words[2:]
+            save(ticket, known)
+    elif verb == "finish" and len(a.words) == 2:
+        draft = load(a.words[1])
+        name, until = (draft.get("answer", {}).get(what) for what in ("draft_id", "draft_expires_at"))
+        if not name:
+            raise Stop(2, f"Ticket {a.words[1]} has no draft")
+        if not isinstance(until, (int, float)):
+            raise Stop(2, f"fal did not say how long the draft of ticket {a.words[1]} lasts")
+        if until / 1000 < time.time():
+            raise Stop(1, f"The draft of ticket {a.words[1]} is too old for that")
+        price = draft["seconds"] * PRICE["1080p"]
+        ask(f"To Kling 4.5 on fal, the draft of ticket {a.words[1]} again:\n\n{visible(draft['body']['prompt'])}\n\n{draft['seconds']} seconds, 1080p.", price)
+        ticket, secret = send(f"{MODEL}/draft-to-video", {"draft_id": name}, draft["seconds"], price, f"kling {draft['seconds']} s, the draft of ticket {a.words[1]} in 1080p", until / 1000)
+    elif len(a.words) == 1:
+        try:
+            with open(0 if a.words[0] == "-" else a.words[0], encoding="utf-8", closefd=a.words[0] != "-") as f:
+                prompt = f.read().strip()
+        except (OSError, ValueError) as e:
+            raise Stop(2, f"I cannot read the prompt: {e}")
+        if not prompt:
+            raise Stop(2, "The prompt is empty")
+        plain = sum(c.isascii() for c in prompt)
+        if plain / 52_000 + (len(prompt) - plain) / 22_000 > 1:
+            raise Stop(2, "The prompt is longer than Kling takes")
+        # Without a number Kling reads one from the prompt or takes 30, and nobody knows the price.
+        if a.seconds is None or not 3 <= a.seconds <= 45:
+            raise Stop(2, "Say how long, from --seconds 3 to --seconds 45")
+        price = a.seconds * PRICE[a.size]
+        ask(f"To Kling 4.5 on fal, exactly this:\n\n{visible(prompt)}\n\n{a.seconds} seconds, {a.size}, {a.shape}.", price)
+        body = {"prompt": prompt, "duration": a.seconds, "resolution": a.size, "aspect_ratio": a.shape}
+        name = "" if a.words[0] == "-" else visible(os.path.basename(a.words[0]))
+        ticket, secret = send(f"{MODEL}/text-to-video", body, a.seconds, price, f"kling {a.seconds} s {a.size} {name}")
+    else:
+        raise Stop(2, 'Tell me what to do. "render --help" lists it')
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS)  # one that came meanwhile counts now
+        wait(ticket, a.out or f"render-{ticket}.mp4", secret)
+    except KeyboardInterrupt:
+        raise Stop(2, f"It goes on at fal. Pick it up with: render resume {ticket}")
+    except OSError as e:
+        raise Stop(2, f"{e}\nTry again with: render resume {ticket}")
+    except Stop as stop:
+        if stop.code == 2:
+            stop.args = (f"{stop}\nTry again with: render resume {ticket}",)
+        raise
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("render: stopped. \"tourniquet status\" shows whether a ticket is open", file=sys.stderr)
+        sys.exit(2)
+    except Stop as stop:
+        print(f"render: {stop}", file=sys.stderr)
+        sys.exit(stop.code)
+    except Exception:
+        traceback.print_exc()
+        sys.exit(2)  # not a no: something may have been sent
