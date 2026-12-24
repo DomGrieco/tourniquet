@@ -142,7 +142,7 @@ sh test/powers.sh
 
 ## Start
 
-You need Blood 0.0.19 to build it, and Python 3.9 or newer for `bin/render`.
+You need Blood 0.0.21 to build it, and Python 3.9 or newer for `bin/render`.
 
 ```sh
 blood build tourniquet.main -o ./tourniquet
